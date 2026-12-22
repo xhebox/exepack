@@ -103,6 +103,7 @@ mod tests {
 			&image,
 			[("kernel", &b"hello pe"[..]), ("mkfs.ext4", &b"second"[..])],
 			Compression::None,
+			None,
 			&mut out,
 		)?;
 
@@ -147,6 +148,7 @@ mod tests {
 				&image,
 				[("kernel", &b"a"[..]), ("KERNEL", &b"b"[..])],
 				Compression::None,
+				None,
 				&mut out,
 			)
 		);

@@ -339,6 +339,7 @@ mod cross_tests {
 			&image,
 			[("kernel", &b"hello elf"[..]), ("other", &b"second"[..])],
 			Compression::None,
+			None,
 			&mut out,
 		)?;
 
@@ -405,6 +406,7 @@ mod tests {
 			&main,
 			[(".text", &b"the item"[..])],
 			Compression::None,
+			None,
 			&mut Vec::new(),
 		)?;
 		Ok(())
@@ -440,6 +442,7 @@ mod tests {
 			&main,
 			[("kernel", &b"the item"[..])],
 			Compression::None,
+			None,
 			&mut out,
 		)?;
 		let growth = u64::try_from(out.len() - main.len())?;

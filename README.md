@@ -20,7 +20,7 @@ Prebuilt binaries come from the GitHub releases; `cargo install exepack-cli` bui
 ## Usage
 
 ```
-exepack --main <executable> --output <image> [--compress none|lz4|gzip[:LEVEL]|brotli[:LEVEL]] --item NAME=PATH [--item NAME=PATH ...]
+exepack --main <executable> --output <image> [--compress none|lz4|gzip[:LEVEL]|brotli[:LEVEL]] [--entitlements <plist>] --item NAME=PATH [--item NAME=PATH ...]
 ```
 
 ```console

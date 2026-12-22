@@ -34,6 +34,7 @@ pub(super) fn append(
 	image: &[u8],
 	items: impl Iterator<Item = (impl AsRef<str>, impl Read)>,
 	compression: Compression,
+	entitlements: Option<&[u8]>,
 	output: &mut impl Write,
 ) -> Result<()> {
 	let header = MachHeader64::<LittleEndian>::parse(image, 0)?;
@@ -53,7 +54,14 @@ pub(super) fn append(
 	let signature = signature
 		.context("the image carries no code signature to move behind the items; sign it first")?;
 	// Read before `dataoff` moves off the original signature.
-	let entitlements = arwen_codesign::extract_entitlements(image);
+	let inherited;
+	let entitlements = match entitlements {
+		Some(custom) => Some(custom),
+		None => {
+			inherited = arwen_codesign::extract_entitlements(image);
+			inherited.as_deref()
+		}
+	};
 
 	let mut built = image.to_vec();
 	built.resize(built.len().next_multiple_of(MACHO_ALIGN), 0);
@@ -67,13 +75,12 @@ pub(super) fn append(
 			.map_err(|_| anyhow::anyhow!("invalid Mach-O code signature command"))?;
 	command.dataoff.set(LittleEndian, dataoff);
 
-	// Sign with the entitlements the input image carried.
-	let options = arwen_codesign::AdhocSignOptions::new(IDENTIFIER).with_entitlements(
-		entitlements.as_deref().map_or(
+	// Sign with the caller's entitlements, or the ones the input image carried.
+	let options =
+		arwen_codesign::AdhocSignOptions::new(IDENTIFIER).with_entitlements(entitlements.map_or(
 			arwen_codesign::Entitlements::None,
 			arwen_codesign::Entitlements::Custom,
-		),
-	);
+		));
 	let signed = arwen_codesign::adhoc_sign(built, &options).context("sign Mach-O")?;
 	output.write_all(&signed).context("write Mach-O")
 }
@@ -212,6 +219,7 @@ mod tests {
 				("this_item_name_exceeds_sixteen_bytes", &b"long name"[..]),
 			],
 			Compression::None,
+			None,
 			&mut out,
 		)?;
 
@@ -283,6 +291,31 @@ mod tests {
 					),
 				]
 		);
+		Ok(())
+	}
+
+	#[test]
+	fn cross_platform_macho_append_replaces_entitlements() -> Result<()> {
+		let image = minimal_signed_macho()?;
+		let custom = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.security.hypervisor</key><true/>
+</dict></plist>"#;
+
+		let mut out = Vec::new();
+		Container::MachO.append(
+			&image,
+			[("kernel", &b"hello macho"[..])],
+			Compression::None,
+			Some(custom),
+			&mut out,
+		)?;
+
+		let ent = arwen_codesign::extract_entitlements(&out).expect("entitlements embedded");
+		let text = String::from_utf8_lossy(&ent);
+		check!(text.contains("com.apple.security.hypervisor"));
+		check!(!text.contains("com.apple.security.cs.allow-jit"));
 		Ok(())
 	}
 }

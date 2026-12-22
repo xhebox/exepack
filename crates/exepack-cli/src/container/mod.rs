@@ -38,13 +38,20 @@ impl Container {
 	}
 
 	/// Write `image` to `output` with `items` embedded in it, each compressed with `compression`.
+	///
+	/// For Mach-O images, `entitlements` replaces any existing entitlements plist when re-signing; passing `Some` for ELF or PE fails.
 	pub fn append<N: AsRef<str>, R: Read>(
 		&self,
 		image: &[u8],
 		items: impl IntoIterator<Item = (N, R)>,
 		compression: Compression,
+		entitlements: Option<&[u8]>,
 		output: &mut impl Write,
 	) -> Result<()> {
+		ensure!(
+			entitlements.is_none() || matches!(self, Self::MachO),
+			"entitlements are only supported for Mach-O images"
+		);
 		let mut names = HashSet::new();
 		let mut checked = Vec::new();
 		for (name, input) in items {
@@ -59,7 +66,7 @@ impl Container {
 		let items = checked.into_iter();
 		match self {
 			Self::Elf => elf::append(image, items, compression, output),
-			Self::MachO => macho::append(image, items, compression, output),
+			Self::MachO => macho::append(image, items, compression, entitlements, output),
 			Self::Pe => pe::append(image, items, compression, output),
 		}
 	}
@@ -85,6 +92,7 @@ mod tests {
 				b"\x7fELF",
 				[("", &b"item"[..])],
 				Compression::None,
+				None,
 				&mut out,
 			)
 		);
@@ -100,10 +108,34 @@ mod tests {
 				b"\x7fELF",
 				[("kernel", &b"item"[..]), ("kernel", &b"item"[..])],
 				Compression::None,
+				None,
 				&mut out,
 			)
 		);
 		assert_snapshot!(twice, @r#"item name "kernel" is embedded twice"#);
 		check!(out.is_empty());
+	}
+
+	#[test]
+	fn entitlements_on_non_macho_are_refused() {
+		insta::allow_duplicates! {
+			for (container, magic) in [
+				(Container::Elf, &b"\x7fELF"[..]),
+				(Container::Pe, &b"MZ"[..]),
+			] {
+				let mut out = Vec::new();
+				assert!(
+					let Err(err) = container.append(
+						magic,
+						[("kernel", &b"item"[..])],
+						Compression::None,
+						Some(b"<plist/>"),
+						&mut out,
+					)
+				);
+				assert_snapshot!(err, @"entitlements are only supported for Mach-O images");
+				check!(out.is_empty());
+			}
+		}
 	}
 }
