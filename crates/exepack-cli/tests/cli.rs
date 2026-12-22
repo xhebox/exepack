@@ -270,6 +270,82 @@ fn packing_keeps_entitlements_and_load_commands() -> Result<()> {
 	Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn packing_embeds_explicit_entitlements() -> Result<()> {
+	let scratch = tempfile::tempdir()?;
+	let entitlements = scratch.path().join("entitlements.plist");
+	std::fs::write(
+		&entitlements,
+		br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>com.apple.security.cs.allow-jit</key><true/>
+</dict></plist>"#,
+	)?;
+
+	let out = scratch.path().join("packed");
+	let item = scratch.path().join("kernel");
+	std::fs::write(&item, b"the item, as it was written")?;
+	let status = Command::new(exepack())
+		.args([
+			"--main",
+			&carrier().display().to_string(),
+			"--output",
+			&out.display().to_string(),
+			"--entitlements",
+			&entitlements.display().to_string(),
+			"--item",
+			&format!("kernel={}", item.display()),
+		])
+		.status()?;
+	assert!(status.success(), "the run failed: {status}");
+
+	let display = Command::new("codesign")
+		.args(["--display", "--entitlements", "-"])
+		.arg(&out)
+		.output()?;
+	let entries = String::from_utf8_lossy(&display.stdout);
+	assert!(
+		entries.contains("com.apple.security.cs.allow-jit"),
+		"the packed copy missed the explicit entitlements: {entries}"
+	);
+	let verification = Command::new("codesign")
+		.args(["--verify", "--strict"])
+		.arg(&out)
+		.output()?;
+	assert!(
+		verification.status.success(),
+		"the packed copy has an invalid signature: {}",
+		String::from_utf8_lossy(&verification.stderr)
+	);
+	Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn entitlements_on_non_macho_fails_and_writes_nothing() -> Result<()> {
+	let scratch = tempfile::tempdir()?;
+	let out = scratch.path().join("packed");
+	let entitlements = scratch.path().join("entitlements.plist");
+	let item = scratch.path().join("kernel");
+	std::fs::write(&entitlements, b"<plist/>")?;
+	std::fs::write(&item, b"the item")?;
+	let stderr = failure(&[
+		"--main",
+		&carrier().display().to_string(),
+		"--output",
+		&out.display().to_string(),
+		"--entitlements",
+		&entitlements.display().to_string(),
+		"--item",
+		&format!("kernel={}", item.display()),
+	]);
+	check!(stderr.contains("Mach-O"));
+	check!(!out.exists());
+	Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn the_output_carries_the_inputs_permissions() -> Result<()> {

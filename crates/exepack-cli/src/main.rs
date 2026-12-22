@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use exepack_cli::{Compression, Container};
 
@@ -18,6 +18,9 @@ struct Cli {
 	#[cfg_attr(feature = "lz4", arg(long, default_value = "lz4"))]
 	#[cfg_attr(not(feature = "lz4"), arg(long, default_value = "none"))]
 	compress: Compression,
+	/// Entitlements plist to embed when signing a Mach-O image (overrides any existing entitlements).
+	#[arg(long, value_name = "PLIST")]
+	entitlements: Option<PathBuf>,
 	/// An item to embed, as `NAME=PATH`; repeat once per item.
 	#[arg(long = "item", value_name = "NAME=PATH", required = true)]
 	items: Vec<String>,
@@ -25,6 +28,15 @@ struct Cli {
 
 fn main() -> Result<()> {
 	let args = Cli::parse();
+
+	let entitlements = args
+		.entitlements
+		.as_deref()
+		.map(|path| {
+			std::fs::read(path)
+				.with_context(|| format!("read entitlements from {}", path.display()))
+		})
+		.transpose()?;
 
 	let mut items: Vec<(&str, std::fs::File)> = Vec::with_capacity(args.items.len());
 	for spec in &args.items {
@@ -38,9 +50,6 @@ fn main() -> Result<()> {
 
 	let mut image = std::fs::File::open(&args.main)
 		.with_context(|| format!("open the main executable {}", args.main.display()))?;
-	let mut out = std::fs::File::create(&args.output)
-		.with_context(|| format!("create {}", args.output.display()))?;
-
 	let metadata = image
 		.metadata()
 		.with_context(|| format!("read the metadata of {}", args.main.display()))?;
@@ -57,8 +66,20 @@ fn main() -> Result<()> {
 		.read_to_end(&mut bytes)
 		.context("read the main executable")?;
 	let container = Container::detect(&bytes)?;
+	ensure!(
+		entitlements.is_none() || matches!(container, Container::MachO),
+		"entitlements are only supported for Mach-O images"
+	);
+	let mut out = std::fs::File::create(&args.output)
+		.with_context(|| format!("create {}", args.output.display()))?;
 	container
-		.append(&bytes, items, args.compress, &mut out)
+		.append(
+			&bytes,
+			items,
+			args.compress,
+			entitlements.as_deref(),
+			&mut out,
+		)
 		.with_context(|| format!("embed items in {}", args.main.display()))?;
 
 	#[cfg(unix)]
