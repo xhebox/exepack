@@ -6,12 +6,8 @@ on:
 permissions:
   contents: read
 
-env:
-  # Task's builtin tar on Windows has no -z; use the runner's.
-  TASK_CORE_UTILS: 'false'
-
 jobs:
-  check:
+  linux:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
@@ -20,29 +16,63 @@ jobs:
         with:
           repo-token: ${{ github.token }}
 
-      # rust-toolchain.toml brings every target the check crosses to.
+      # rust-toolchain.toml brings every target the check and cross-build use.
       - name: Install rust
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           # Leave RUSTFLAGS unset; it would override the rustflags in .cargo/config.toml.
           rustflags: ""
-          cache-shared-key: cargo-check
+          cache-shared-key: cargo-linux
+
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Install cargo-portable
+        uses: messense/setup-cargo-portable@v1
+        with:
+          version: '0.10.1'
+          targets: |
+            x86_64-unknown-linux-musl
+            aarch64-apple-darwin
+            x86_64-pc-windows-msvc
+          clang: 'false'
+          cache: 'true'
 
       - name: Check
         run: task check
 
+      - name: Test
+        run: task test -- --target x86_64-unknown-linux-musl
+
+      - name: Cache Windows MSVC SDK
+        id: msvc-sdk
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/msvc-sdk
+          key: xwin-0.10.0-x86_64
+
+      - name: Fetch Windows MSVC SDK
+        if: steps.msvc-sdk.outputs.cache-hit != 'true'
+        run: |
+          # Work around cargo-portable's VisualStudio.vsman SHA-256 check failing on Microsoft's VS 18 channel.
+          curl -fsSL https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz --strip-components=1 -C "$RUNNER_TEMP" xwin-0.10.0-x86_64-unknown-linux-musl/xwin
+          "$RUNNER_TEMP/xwin" --accept-license --temp --http-retry 3 --arch x86_64 splat --output "$RUNNER_TEMP/msvc-sdk"
+
+      # Verify every release build and tarball before merging.
+      - name: Build
+        env:
+          CARGO_PORTABLE_MSVC_SDK: ${{ runner.temp }}/msvc-sdk
+        run: task dist
+
   test:
     name: ${{ matrix.target }}
-    needs: check
+    needs: linux
     runs-on: ${{ matrix.runs-on }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runs-on: ubuntu-26.04
-            target: x86_64-unknown-linux-musl
-          - runs-on: ubuntu-26.04-arm
-            target: aarch64-unknown-linux-musl
           - runs-on: macos-26
             target: aarch64-apple-darwin
           - runs-on: windows-2025
@@ -67,7 +97,3 @@ jobs:
 
       - name: Test
         run: task test -- --target ${{ matrix.target }}
-
-      # Verify the release build and tarball before merging; the release builds them again.
-      - name: Build
-        run: task build TARGET=${{ matrix.target }}

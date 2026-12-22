@@ -2,7 +2,7 @@ version: '3'
 
 vars:
   # Every target a release ships.
-  TARGETS: x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-pc-windows-msvc
+  TARGETS: x86_64-unknown-linux-musl aarch64-apple-darwin x86_64-pc-windows-msvc
 
 tasks:
   check:
@@ -16,12 +16,12 @@ tasks:
   check-target:
     internal: true
     cmds:
-      - cargo clippy --all-targets --locked --target {{.TARGET}} {{.CLI_ARGS}}
+      - cargo clippy --workspace --all-targets --locked --target {{.TARGET}} {{.CLI_ARGS}}
 
   test:
     desc: "Run every test on the host"
     cmds:
-      - cargo nextest run --locked {{.CLI_ARGS}}
+      - cargo nextest run --workspace --locked {{.CLI_ARGS}}
 
   fixtures:
     internal: true
@@ -39,7 +39,7 @@ tasks:
     silent: true
     deps: [fixtures]
     cmds:
-      - cargo build --release --locked
+      - cargo build --release --locked -p exepack-cli --bin exepack
       - |
         exe=target/release/exepack
         dir=target/bench
@@ -58,8 +58,9 @@ tasks:
     silent: true
     deps: [fixtures]
     cmds:
+      - cargo build --release --locked -p exepack-cli --bin exepack
+      - cargo build --release --locked -p exepack --example probe
       - |
-        cargo build --release --locked --bin exepack --example probe
         exe=target/release/exepack
         probe=target/release/examples/probe
         dir=target/bench
@@ -85,6 +86,13 @@ tasks:
     requires:
       vars: [TARGET]
     cmds:
-      - cargo build --release --locked --target {{.TARGET}}
+      - cargo portable build --release --locked -p exepack-cli --bin exepack --target {{.TARGET}}
       - mkdir -p dist
       - tar -czf 'dist/exepack-{{.TARGET}}.tar.gz' -C 'target/{{.TARGET}}/release' 'exepack{{if contains "windows" .TARGET}}.exe{{end}}'
+
+  dist:
+    desc: "Build every release tarball into dist/"
+    cmds:
+      - for: { var: TARGETS }
+        task: build
+        vars: { TARGET: '{{.ITEM}}' }

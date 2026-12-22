@@ -12,24 +12,22 @@
 //! Each item is one note of type `NOTE_TYPE`, named after the item, whose desc is the packed item alone.
 
 use std::{
-	borrow::Cow,
 	io::{self, Read, Write},
 	mem::size_of,
-	sync::OnceLock,
 };
 
-use super::Compression;
-use crate::error::{Error, OrInvalid};
 use anyhow::{Context, Result, ensure};
 use object::{
 	elf::{self, FileHeader64, NoteHeader64, ProgramHeader64, SectionHeader64},
-	endian::{Endianness, NativeEndian, U32, U64},
+	endian::{Endianness, U32, U64},
 	pod,
-	read::elf::{FileHeader, NoteIterator, SectionHeader},
+	read::elf::{FileHeader, SectionHeader},
 };
 
+use crate::Compression;
+
 // The one mark of our own notes: the image carries notes by others too, and each of ours is named after the item it packs.
-const NOTE_TYPE: elf::NoteType = elf::NoteType(0x67B8_1572);
+const NOTE_TYPE: elf::NoteType = elf::NoteType(exepack::wire::ELF_NOTE_TYPE);
 type Header = FileHeader64<Endianness>;
 type Program = ProgramHeader64<Endianness>;
 type Section = SectionHeader64<Endianness>;
@@ -232,96 +230,163 @@ fn new_section(endian: Endianness, name: u32, kind: elf::SectionType, span: Span
 	}
 }
 
-#[cfg(target_pointer_width = "64")]
-type NativeHeader = FileHeader64<NativeEndian>;
-#[cfg(target_pointer_width = "32")]
-type NativeHeader = elf::FileHeader32<NativeEndian>;
+#[cfg(test)]
+mod cross_tests {
+	use std::io::Read;
 
-/// The alignment and bytes of the PT_NOTE segment that holds the items.
-type Notes = (<NativeHeader as FileHeader>::Word, &'static [u8]);
-
-/// Locate the PT_NOTE segment of the main executable.
-fn locate_notes() -> Result<Notes, Error> {
-	let mut image: Option<libc::dl_phdr_info> = None;
-	// The callback stops the walk with 1, so the return value is 1 exactly when libc reached it.
-	let walked = unsafe {
-		// The info of the main executable, taken by value: libc keeps it only for the call.
-		unsafe extern "C" fn first_image(
-			info: *mut libc::dl_phdr_info,
-			_size: usize,
-			data: *mut libc::c_void,
-		) -> libc::c_int {
-			// SAFETY: libc supplies a valid info for the duration of the call, and data points to the Option the caller owns.
-			unsafe { *data.cast::<Option<libc::dl_phdr_info>>() = Some(*info) };
-			1
-		}
-		// SAFETY: the callback receives a pointer to image for the duration of this synchronous call and stops at the main executable.
-		libc::dl_iterate_phdr(
-			Some(first_image),
-			(&mut image as *mut Option<libc::dl_phdr_info>).cast(),
-		)
-	};
-	let Some(image) = image else {
-		// A zero means the callback never ran: libc walked no image at all.
-		return Err(Error::not_found(format!(
-			"the running image carries no such item, and libc described no image: dl_iterate_phdr returned {walked}"
-		)));
+	use super::*;
+	use crate::Container;
+	use anyhow::Result;
+	use assert2::{assert, check};
+	use object::{
+		endian::U16,
+		read::elf::{NoteIterator, ProgramHeader as _},
 	};
 
-	// SAFETY: the loader keeps them mapped for the process lifetime.
-	let programs =
-		unsafe { std::slice::from_raw_parts(image.dlpi_phdr, usize::from(image.dlpi_phnum)) };
-	let base = image.dlpi_addr as usize;
-	let not_found = || Error::not_found("the running image carries no such item");
-	// `append` pushes its PT_LOAD and PT_NOTE after the existing ones, so ours are the last of each.
-	let (Some(load), Some(program)) = (
-		programs.iter().rfind(|p| p.p_type == libc::PT_LOAD),
-		programs.iter().rfind(|p| p.p_type == libc::PT_NOTE),
-	) else {
-		return Err(not_found());
-	};
-
-	// PT_NOTE creates no mapping, and GNU strip moves the note and its PT_LOAD without updating the PT_NOTE's p_vaddr. Resolve its file range through the PT_LOAD instead.
-	let size = program.p_filesz;
-	let Some(start) = program.p_offset.checked_sub(load.p_offset).filter(|start| {
-		size != 0
-			&& start
-				.checked_add(size)
-				.is_some_and(|end| end <= load.p_filesz)
-	}) else {
-		return Err(not_found());
-	};
-	// The segment is mapped, so its address and size fit in a usize.
-	let address = (load.p_vaddr as usize)
-		.wrapping_add(start as usize)
-		.wrapping_add(base);
-	// SAFETY: the note range was checked against the executable's file-backed load segments.
-	let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, size as usize) };
-
-	Ok((program.p_align, bytes))
-}
-
-pub(super) fn find(name: &str) -> Result<(Option<Cow<'static, str>>, &'static [u8]), Error> {
-	static NOTES: OnceLock<Result<Notes, Error>> = OnceLock::new();
-	let (align, bytes) = *NOTES
-		.get_or_init(locate_notes)
-		.as_ref()
-		.map_err(Clone::clone)?;
-	let notes = NoteIterator::<NativeHeader>::new(NativeEndian, align, bytes)
-		.or_invalid("a PT_NOTE segment of the running image is malformed")?;
-	for note in notes {
-		let note = note.or_invalid("a note of the running image is malformed")?;
-		// The type comes first: the notes of the running image are not all ours, and a note by another tool could bear the name we are after.
-		let stored = std::str::from_utf8(note.name()).ok();
-		if note.n_type(NativeEndian) == NOTE_TYPE && stored == Some(name) {
-			return Ok((stored.map(Cow::Borrowed), note.desc()));
-		}
+	fn minimal_elf() -> Vec<u8> {
+		const SHSTRTAB: usize = 0x100;
+		const SHOFF: usize = 0x200;
+		let endian = Endianness::Little;
+		let strings = b"\0.text\0.shstrtab\0";
+		let mut bytes = vec![0u8; 0x1000];
+		let e_ident = elf::Ident {
+			magic: elf::ELFMAG,
+			class: elf::ELFCLASS64,
+			data: elf::ELFDATA2LSB,
+			version: elf::EV_CURRENT,
+			os_abi: elf::OsAbi(0),
+			abi_version: 0,
+			padding: [0; 7],
+		};
+		let header = Header {
+			e_ident,
+			e_type: U16::new(endian, elf::ET_DYN),
+			e_machine: U16::new(endian, elf::EM_X86_64),
+			e_version: U32::new(endian, 1),
+			e_entry: U64::new(endian, 0),
+			e_phoff: U64::new(endian, size_of::<Header>() as u64),
+			e_shoff: U64::new(endian, SHOFF as u64),
+			e_flags: U32::new(endian, elf::FileFlags(0)),
+			e_ehsize: U16::new(endian, size_of::<Header>() as u16),
+			e_phentsize: U16::new(endian, size_of::<Program>() as u16),
+			e_phnum: U16::new(endian, 1),
+			e_shentsize: U16::new(endian, size_of::<Section>() as u16),
+			e_shnum: U16::new(endian, 3),
+			e_shstrndx: U16::new(endian, elf::SymbolSection(2)),
+		};
+		let program = new_program(
+			endian,
+			elf::PT_LOAD,
+			Span {
+				offset: 0,
+				address: 0,
+				size: 0x1000,
+				align: 0x1000,
+			},
+		);
+		let null = Section {
+			sh_name: U32::new(endian, 0),
+			sh_type: U32::new(endian, elf::SHT_NULL),
+			sh_flags: U64::new(endian, elf::SectionFlags(0)),
+			sh_addr: U64::new(endian, 0),
+			sh_offset: U64::new(endian, 0),
+			sh_size: U64::new(endian, 0),
+			sh_link: U32::new(endian, 0),
+			sh_info: U32::new(endian, 0),
+			sh_addralign: U64::new(endian, 0),
+			sh_entsize: U64::new(endian, 0),
+		};
+		let text = Section {
+			sh_name: U32::new(endian, 1),
+			sh_type: U32::new(endian, elf::SHT_PROGBITS),
+			sh_flags: U64::new(endian, elf::SHF_ALLOC | elf::SHF_EXECINSTR),
+			sh_addr: U64::new(endian, 0x80),
+			sh_offset: U64::new(endian, 0x80),
+			sh_size: U64::new(endian, 0x10),
+			sh_link: U32::new(endian, 0),
+			sh_info: U32::new(endian, 0),
+			sh_addralign: U64::new(endian, 16),
+			sh_entsize: U64::new(endian, 0),
+		};
+		let shstrtab = Section {
+			sh_name: U32::new(endian, 7),
+			sh_type: U32::new(endian, elf::SHT_STRTAB),
+			sh_flags: U64::new(endian, elf::SectionFlags(0)),
+			sh_addr: U64::new(endian, 0),
+			sh_offset: U64::new(endian, SHSTRTAB as u64),
+			sh_size: U64::new(endian, strings.len() as u64),
+			sh_link: U32::new(endian, 0),
+			sh_info: U32::new(endian, 0),
+			sh_addralign: U64::new(endian, 1),
+			sh_entsize: U64::new(endian, 0),
+		};
+		bytes[..size_of::<Header>()].copy_from_slice(pod::bytes_of(&header));
+		bytes[size_of::<Header>()..size_of::<Header>() + size_of::<Program>()]
+			.copy_from_slice(pod::bytes_of(&program));
+		bytes[SHSTRTAB..SHSTRTAB + strings.len()].copy_from_slice(strings);
+		let sections = [null, text, shstrtab];
+		let sections = pod::bytes_of_slice(&sections);
+		bytes[SHOFF..SHOFF + sections.len()].copy_from_slice(sections);
+		bytes
 	}
 
-	Err(Error::not_found("the running image carries no such item"))
+	#[test]
+	fn cross_platform_elf_append_embeds_notes() -> Result<()> {
+		let image = minimal_elf();
+		assert!(matches!(Container::detect(&image)?, Container::Elf));
+		let mut out = Vec::new();
+		Container::Elf.append(
+			&image,
+			[("kernel", &b"hello elf"[..]), ("other", &b"second"[..])],
+			Compression::None,
+			&mut out,
+		)?;
+
+		let header = Header::parse(out.as_slice())?;
+		let endian = header.endian()?;
+		let programs = header.program_headers(endian, out.as_slice())?;
+		let note_phdr = programs
+			.iter()
+			.rfind(|p| p.p_type.get(endian) == elf::PT_NOTE)
+			.expect("packed ELF carries PT_NOTE");
+		let note_bytes = note_phdr
+			.data(endian, out.as_slice())
+			.map_err(|()| anyhow::anyhow!("invalid PT_NOTE range"))?;
+		let notes = NoteIterator::<Header>::new(endian, note_phdr.p_align.get(endian), note_bytes)?;
+		let mut found = Vec::new();
+		for note in notes {
+			let note = note?;
+			if note.n_type(endian) == NOTE_TYPE {
+				let name = std::str::from_utf8(note.name())?.to_owned();
+				let leaked: &'static [u8] = Box::leak(note.desc().to_vec().into_boxed_slice());
+				let mut item = exepack::wire::decode(leaked)?;
+				let mut decoded = Vec::new();
+				item.read_to_end(&mut decoded)?;
+				found.push((name, decoded));
+			}
+		}
+		check!(
+			found
+				== vec![
+					("kernel".to_owned(), b"hello elf".to_vec()),
+					("other".to_owned(), b"second".to_vec()),
+				]
+		);
+
+		// The section table grows too, so section-based tools keep the notes.
+		let sections = header.section_headers(endian, out.as_slice())?;
+		check!(sections.len() == 5);
+		let strings = header.section_strings(endian, out.as_slice(), sections)?;
+		let mut names = Vec::new();
+		for section in sections {
+			names.push(std::str::from_utf8(section.name(endian, strings)?)?.to_owned());
+		}
+		check!(names == vec!["", ".text", ".shstrtab", ".exepack.phdrs", ".note.exepack"]);
+		Ok(())
+	}
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
 	use crate::{Compression, Container};
 	use anyhow::{Result, anyhow};

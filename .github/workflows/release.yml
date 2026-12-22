@@ -7,26 +7,11 @@ on:
 permissions:
   contents: read
 
-env:
-  # Task's builtin tar on Windows has no -z; use the runner's.
-  TASK_CORE_UTILS: 'false'
-
 jobs:
-  dist:
-    name: ${{ matrix.target }}
-    runs-on: ${{ matrix.runs-on }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runs-on: ubuntu-26.04
-            target: x86_64-unknown-linux-musl
-          - runs-on: ubuntu-26.04-arm
-            target: aarch64-unknown-linux-musl
-          - runs-on: macos-26
-            target: aarch64-apple-darwin
-          - runs-on: windows-2025
-            target: x86_64-pc-windows-msvc
+  release:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
 
@@ -34,33 +19,44 @@ jobs:
         with:
           repo-token: ${{ github.token }}
 
+      # rust-toolchain.toml brings every target we build for.
       - name: Install rust
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          target: ${{ matrix.target }}
           # Leave RUSTFLAGS unset; it would override the rustflags in .cargo/config.toml.
           rustflags: ""
-          cache-shared-key: cargo-${{ runner.os }}-${{ runner.arch }}
+          cache-shared-key: cargo-release
 
-      - name: Build
-        run: task build TARGET=${{ matrix.target }}
-
-      - uses: actions/upload-artifact@v7
+      - name: Install cargo-portable
+        uses: messense/setup-cargo-portable@v1
         with:
-          name: exepack-${{ matrix.target }}
-          path: dist/exepack-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
+          version: '0.10.1'
+          targets: |
+            x86_64-unknown-linux-musl
+            aarch64-apple-darwin
+            x86_64-pc-windows-msvc
+          clang: 'false'
+          cache: 'true'
 
-  release:
-    needs: dist
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
+      - name: Cache Windows MSVC SDK
+        id: msvc-sdk
+        uses: actions/cache@v6
         with:
-          path: dist
-          merge-multiple: true
+          path: ${{ runner.temp }}/msvc-sdk
+          key: xwin-0.10.0-x86_64
+
+      - name: Fetch Windows MSVC SDK
+        if: steps.msvc-sdk.outputs.cache-hit != 'true'
+        run: |
+          # Work around cargo-portable's VisualStudio.vsman SHA-256 check failing on Microsoft's VS 18 channel.
+          curl -fsSL https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz --strip-components=1 -C "$RUNNER_TEMP" xwin-0.10.0-x86_64-unknown-linux-musl/xwin
+          "$RUNNER_TEMP/xwin" --accept-license --temp --http-retry 3 --arch x86_64 splat --output "$RUNNER_TEMP/msvc-sdk"
+
+      - name: Build release tarballs
+        env:
+          CARGO_PORTABLE_MSVC_SDK: ${{ runner.temp }}/msvc-sdk
+        run: task dist
 
       - name: Publish
         uses: softprops/action-gh-release@v3
@@ -91,6 +87,6 @@ jobs:
         id: auth
 
       - name: Publish
-        run: cargo publish --locked
+        run: cargo publish --workspace --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

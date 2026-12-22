@@ -331,7 +331,20 @@ dependencies = [
 
 [[package]]
 name = "exepack"
-version = "0.6.5"
+version = "0.7.0"
+dependencies = [
+ "assert2",
+ "brotli",
+ "flate2",
+ "libc",
+ "lz4_flex",
+ "object",
+ "windows-sys",
+]
+
+[[package]]
+name = "exepack-cli"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "arwen-codesign",
@@ -339,14 +352,13 @@ dependencies = [
  "brotli",
  "clap",
  "editpe",
+ "exepack",
  "flate2",
  "insta",
- "libc",
  "lz4_flex",
  "object",
  "rstest",
  "tempfile",
- "windows-sys",
 ]
 
 [[package]]

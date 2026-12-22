@@ -1,116 +1,18 @@
-//! The Mach-O container: the items are appended past the end of the image.
-//!
-//! No load command is added. The payload is appended, the code signature is moved behind it, and `__LINKEDIT` is grown to cover both, which maps the payload into the process at run time.
-//!
-//! Layout of the appended bytes:
-//!
-//! ```text
-//! [original image][pad][MARKER][record ...][pad][signature]
-//! record = name length | data length | name | data
-//! ```
-//!
-//! Both lengths come before the name, so one record can be stepped over using its ten byte header.
+//! Read the items appended past the end of the running Mach-O image.
 
-use std::{
-	borrow::Cow,
-	io::{Read, Write},
-	mem::size_of,
-	sync::OnceLock,
-};
+use std::borrow::Cow;
+use std::mem::size_of;
+use std::sync::OnceLock;
 
-use super::Compression;
+use object::endian::LittleEndian;
+use object::macho::{self, MachHeader64};
+use object::read::macho::{LoadCommandVariant, MachHeader, Segment};
+
 use crate::error::{Error, OrInvalid};
-use anyhow::{Context, Result, ensure};
-use object::{
-	endian::LittleEndian,
-	macho::{self, LinkeditDataCommand, MachHeader64},
-	read::macho::{LoadCommandVariant, MachHeader, Segment},
-};
-
-// The payload opens with this marker, so the reader can pick it out of the bytes `__LINKEDIT` maps.
-const MARKER: &[u8; 8] = b"EXEPACK\x04";
-
-// The identifier an ad-hoc signature carries. `arwen-codesign` cannot read the one the image was signed with, so it is fixed rather than preserved.
-const IDENTIFIER: &str = "a.out";
-
-// The payload and the signature behind it both start on this boundary.
-const ALIGN: usize = 16;
+use crate::wire::{MACHO_ALIGN, MACHO_MARKER};
 
 // A record's header: a u16 name length and a u64 data length.
 const RECORD_LEN: usize = 2 + 8;
-
-/// Append the items to the image.
-///
-/// Each item is one record of its own, named in the record rather than by a load command, because a Mach-O section name is 16 bytes at most and every added load command would move the sections behind it.
-pub(super) fn append(
-	image: &[u8],
-	items: impl Iterator<Item = (impl AsRef<str>, impl Read)>,
-	compression: Compression,
-	output: &mut impl Write,
-) -> Result<()> {
-	let header = MachHeader64::<LittleEndian>::parse(image, 0)?;
-	ensure!(
-		header.is_little_endian(),
-		"the image is not a 64-bit little-endian Mach-O"
-	);
-	let mut signature = None;
-	for command in header.load_commands(LittleEndian, image, 0)? {
-		let command = command?;
-		if command.cmd() == macho::LC_CODE_SIGNATURE {
-			command.data::<LinkeditDataCommand<LittleEndian>>()?;
-			signature = Some(usize::try_from(command.offset())?);
-			break;
-		}
-	}
-	let signature = signature
-		.context("the image carries no code signature to move behind the items; sign it first")?;
-	// Read before `dataoff` moves off the original signature.
-	let entitlements = arwen_codesign::extract_entitlements(image);
-
-	let mut built = image.to_vec();
-	built.resize(built.len().next_multiple_of(ALIGN), 0);
-	built.extend_from_slice(MARKER);
-	write_records(&mut built, items, compression)?;
-	built.resize(built.len().next_multiple_of(ALIGN), 0);
-	// Point the signature past the payload; signing grows `__LINKEDIT` up to it.
-	let dataoff = u32::try_from(built.len())?;
-	let (command, _) =
-		object::pod::from_bytes_mut::<LinkeditDataCommand<LittleEndian>>(&mut built[signature..])
-			.map_err(|_| anyhow::anyhow!("invalid Mach-O code signature command"))?;
-	command.dataoff.set(LittleEndian, dataoff);
-
-	// Sign with the entitlements the input image carried.
-	let options = arwen_codesign::AdhocSignOptions::new(IDENTIFIER).with_entitlements(
-		entitlements.as_deref().map_or(
-			arwen_codesign::Entitlements::None,
-			arwen_codesign::Entitlements::Custom,
-		),
-	);
-	let signed = arwen_codesign::adhoc_sign(built, &options).context("sign Mach-O")?;
-	output.write_all(&signed).context("write Mach-O")
-}
-
-/// Append each item as a record: name length, data length, name, data.
-fn write_records(
-	built: &mut Vec<u8>,
-	items: impl Iterator<Item = (impl AsRef<str>, impl Read)>,
-	compression: Compression,
-) -> Result<()> {
-	for (name, input) in items {
-		let name = name.as_ref();
-		let name_len = u16::try_from(name.len()).context("an item name is too long")?;
-		built.extend_from_slice(&name_len.to_le_bytes());
-		// The data length waits for the item to be compressed.
-		let data_len = built.len();
-		built.extend_from_slice(&[0; 8]);
-		built.extend_from_slice(name.as_bytes());
-		let data = built.len();
-		compression.encode(input, built)?;
-		let len = u64::try_from(built.len() - data)?;
-		built[data_len..data_len + 8].copy_from_slice(&len.to_le_bytes());
-	}
-	Ok(())
-}
 
 /// The records the running image's payload carries behind the marker. Only the first call walks the load commands.
 fn locate_records() -> Result<&'static [u8], Error> {
@@ -172,10 +74,10 @@ fn locate_records() -> Result<&'static [u8], Error> {
 	let payload = unsafe { std::slice::from_raw_parts(address as *const u8, end) };
 
 	let start = payload
-		.chunks(ALIGN)
-		.position(|chunk| chunk.starts_with(MARKER))
+		.chunks(MACHO_ALIGN)
+		.position(|chunk| chunk.starts_with(MACHO_MARKER))
 		.ok_or_else(|| Error::not_found("the running image carries no items"))?;
-	Ok(&payload[start * ALIGN + MARKER.len()..])
+	Ok(&payload[start * MACHO_ALIGN + MACHO_MARKER.len()..])
 }
 
 /// The bytes stored under `name` in the running image.
