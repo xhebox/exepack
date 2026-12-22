@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use exepack::{Compression, Container};
+use exepack_cli::{Compression, Container};
 
 #[derive(Parser)]
 #[command(version, about = "Embed items into a single executable")]
@@ -15,7 +15,8 @@ struct Cli {
 	#[arg(long)]
 	output: PathBuf,
 	/// Compression applied to each item: none, lz4, gzip[:0-9] (default 6) or brotli[:0-11] (default 11).
-	#[arg(long, default_value = "lz4")]
+	#[cfg_attr(feature = "lz4", arg(long, default_value = "lz4"))]
+	#[cfg_attr(not(feature = "lz4"), arg(long, default_value = "none"))]
 	compress: Compression,
 	/// An item to embed, as `NAME=PATH`; repeat once per item.
 	#[arg(long = "item", value_name = "NAME=PATH", required = true)]

@@ -12,10 +12,10 @@ ELF and Mach-O is highly inspired by [libsui](https://github.com/denoland/sui), 
 ## Install
 
 ```
-cargo binstall exepack
+cargo binstall exepack-cli
 ```
 
-Prebuilt binaries come from the GitHub releases; `cargo install exepack` builds from source.
+Prebuilt binaries come from the GitHub releases; `cargo install exepack-cli` builds from source.
 
 ## Usage
 
